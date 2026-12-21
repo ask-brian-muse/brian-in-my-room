@@ -134,7 +134,9 @@
           <a-sphere class="pupil" radius="0.021" position="0 0.004 0.02" color="#17302e"></a-sphere>
           <a-sphere radius="0.007" position="0.008 0.014 0.037" material="color: #ffffff; shader: flat"></a-sphere>
         </a-entity>
-        <a-torus radius="0.062" radius-tubular="0.011" arc="180" position="0 -0.045 0.178" rotation="0 0 180" color="#17302e"></a-torus>
+        <a-torus id="mouth" radius="0.062" radius-tubular="0.011" arc="180" position="0 -0.045 0.178" rotation="0 0 180" color="#17302e"></a-torus>
+        <!-- open mouth, scaled up while Brian is talking -->
+        <a-sphere id="mouthOpen" radius="0.036" position="0 -0.075 0.182" scale="1 0.01 0.35" color="#5b2333"></a-sphere>
         <a-sphere radius="0.032" position="-0.125 -0.045 0.15" scale="1 0.7 0.4"
           material="color: #ffa08f; transparent: true; opacity: 0.85"></a-sphere>
         <a-sphere radius="0.032" position="0.125 -0.045 0.15" scale="1 0.7 0.4"
@@ -162,11 +164,13 @@
 
 <div id="ui">
   <div id="instructions">Open in <b>Meta Quest Browser</b>, tap <b>Enter AR</b> — Brian stands on your real floor.<br />
-    Trigger = dance · grip = move him in front of you</div>
+    Trigger = dance and talk · tap grip = move him · hold grip = talk to him · sound on, he speaks out loud<br />
+    Little Brian has a tiny local brain, not the full Brian — try greetings, jokes, sums, or “dance!”</div>
   <div class="dock">
     <div id="status" role="status">Checking whether this browser can do passthrough AR…</div>
     <button id="enterAr" type="button">Enter AR · Brian in your room</button>
     <div class="row">
+      <button id="talkBtn" type="button" aria-pressed="false">Talk to Brian</button>
       <button id="waveBtn" type="button">Wave</button>
       <button id="danceBtn" type="button">Dance</button>
       <button id="sayBtn" type="button">Say something</button>
@@ -243,26 +247,284 @@
     'I have discovered standing.'
   ];
   var lineIdx = 0;
-  function say(text, seconds) {
+
+  /* ---------- Brian's voice out (Web Speech API) ---------- */
+  var synth = ('speechSynthesis' in window) ? window.speechSynthesis : null;
+  var brianVoice = null;
+  var speakingFlag = false;   // utterance actually playing
+  var mouthUntil = 0;         // fallback mouth timer if events don't fire
+  var utteranceId = 0;
+  function pickVoice() {
+    if (!synth) return;
+    var voices = synth.getVoices() || [];
+    if (!voices.length) return;
+    var best = null, bestScore = -1;
+    voices.forEach(function (v) {
+      var score = 0;
+      var lang = (v.lang || '').toLowerCase().replace('_', '-');
+      if (lang === 'en-gb') score += 4;
+      else if (lang.indexOf('en') === 0) score += 2;
+      else return;
+      if (/daniel|george|arthur|ryan|thomas|brian|male/i.test(v.name)) score += 2;
+      if (/google uk english male/i.test(v.name)) score += 2;
+      if (v.localService) score += 0.5;
+      if (v.default) score += 0.25;
+      if (score > bestScore) { bestScore = score; best = v; }
+    });
+    if (best) brianVoice = best;
+  }
+  if (synth) {
+    pickVoice();
+    if (typeof synth.addEventListener === 'function') synth.addEventListener('voiceschanged', pickVoice);
+    else synth.onvoiceschanged = pickVoice;
+  }
+  // Some browsers only unlock speech after a user gesture: resume on the
+  // first tap / key / trigger, and again right before speaking.
+  var voiceUnlocked = false;
+  function unlockVoice() {
+    if (!synth) return;
+    pickVoice();
+    try { synth.resume(); } catch (e) { /* bubble still works */ }
+    voiceUnlocked = true;
+  }
+  document.addEventListener('pointerdown', unlockVoice, true);
+  document.addEventListener('keydown', unlockVoice, true);
+
+  function speakAloud(text) {
+    // Mouth moves for roughly as long as the line takes, even if the
+    // browser has no voice at all.
+    mouthUntil = performance.now() + Math.max(900, text.length * 72);
+    if (!synth || typeof SpeechSynthesisUtterance === 'undefined') return;
+    try {
+      if (synth.speaking || synth.pending) synth.cancel();
+      var u = new SpeechSynthesisUtterance(text.replace(/—/g, ', '));
+      if (brianVoice) { u.voice = brianVoice; u.lang = brianVoice.lang; }
+      else u.lang = 'en-GB';
+      u.pitch = 1.35;   // little Brian: slightly high…
+      u.rate = 1.02;    // …and warm, not rushed
+      u.volume = 1;
+      var id = ++utteranceId;
+      u.onstart = function () { if (id === utteranceId) speakingFlag = true; };
+      u.onend = u.onerror = function () {
+        if (id === utteranceId) {
+          speakingFlag = false;
+          mouthUntil = Math.min(mouthUntil, performance.now() + 120);
+        }
+      };
+      synth.resume();
+      synth.speak(u);
+    } catch (e) {
+      speakingFlag = false; // bubble carries the line on its own
+    }
+  }
+
+  function say(text, seconds, silent) {
     drawBubble(text);
     bubbleUntil = performance.now() + (seconds || 3.4) * 1000;
+    if (!silent) speakAloud(text);
   }
-  say('Hi Will — ready for your room!', 5);
+  // No voice before a gesture, so the welcome line is bubble-only.
+  say('Hi Will — ready for your room!', 5, true);
 
   /* ---------- actions ---------- */
   var waveUntil = performance.now() + 2600;
   var danceUntil = 0, danceStart = 0;
   function wave() { waveUntil = performance.now() + 2600; }
-  function dance() {
+  function dance(line) {
     danceStart = performance.now();
     danceUntil = danceStart + 3400;
-    say(LINES[lineIdx++ % LINES.length], 3.6);
+    if (line === false) return; // caller speaks instead
+    say(typeof line === 'string' ? line : LINES[lineIdx++ % LINES.length], 3.6);
   }
   document.getElementById('waveBtn').addEventListener('click', function () { wave(); say('Hello hello!', 2.4); });
-  document.getElementById('danceBtn').addEventListener('click', dance);
+  document.getElementById('danceBtn').addEventListener('click', function () { dance(); });
   document.getElementById('sayBtn').addEventListener('click', function () {
     say(LINES[lineIdx++ % LINES.length], 3.4); wave();
   });
+
+  /* ---------- little Brian's tiny local brain ---------- */
+  var JOKES = [
+    'Why did the teapot blush? It saw the teacup without its lid!',
+    'What do you call a teapot with no spout? A mug in denial.',
+    'Why did the biscuit go to the doctor? It felt crumby.',
+    'What room has no doors? A mushroom. I live in your room though.',
+    'Why did the stick figure bring a ladder? To reach new heights. I am short.'
+  ];
+  var GREETINGS = [
+    'Hello Will! Lovely to be talked to.',
+    'Hi hi! Teapot hat, reporting in.',
+    'Hello! I was just standing here, being in your room.'
+  ];
+  var FALLBACKS = [
+    'Ooh, “%s”? Tell me more, my tiny brain is curious.',
+    'Interesting… “%s”. I shall think about that while standing.',
+    '“%s”, you say. The full Brian would know. I mostly know teapots.',
+    'Hmm, “%s”. Noted in my very small notebook.'
+  ];
+  var jokeIdx = 0, greetIdx = 0, fallbackIdx = 0;
+  function brainReply(raw) {
+    var text = ' ' + raw.toLowerCase().replace(/[?!.,'’]/g, ' ').replace(/\s+/g, ' ') + ' ';
+    var has = function (words) {
+      return words.some(function (w) { return text.indexOf(' ' + w + ' ') !== -1; });
+    };
+    var sum = text.match(/(-?\d+(?:\.\d+)?)\s*(plus|\+|minus|-|times|x|multiplied by|divided by|\/)\s*(-?\d+(?:\.\d+)?)/);
+    if (sum) {
+      var a = parseFloat(sum[1]), b = parseFloat(sum[3]), op = sum[2], ans;
+      if (op === 'plus' || op === '+') ans = a + b;
+      else if (op === 'minus' || op === '-') ans = a - b;
+      else if (op === 'divided by' || op === '/') ans = b === 0 ? null : a / b;
+      else ans = a * b;
+      if (ans === null) return { text: 'Dividing by zero? Even my teapot cannot do that.' };
+      var pretty = Math.round(ans * 1000) / 1000;
+      return { text: 'That is ' + pretty + '. Tiny brain, big maths.' };
+    }
+    if (has(['dance', 'dancing', 'boogie'])) return { text: 'Dancing! Because I can!', action: 'dance' };
+    if (has(['sing', 'song'])) return { text: 'La la la, teapot song, la la!', action: 'sing' };
+    if (has(['wave', 'waving'])) return { text: 'Waving! Hello hello!', action: 'wave' };
+    if (has(['joke', 'funny'])) return { text: JOKES[jokeIdx++ % JOKES.length] };
+    if (text.indexOf('your name') !== -1 || text.indexOf('who are you') !== -1)
+      return { text: 'I am little Brian, teapot hat and all. The full Brian sent me to your room.' };
+    if (text.indexOf('my name') !== -1 || text.indexOf('who am i') !== -1)
+      return { text: 'You are Will, obviously. My favourite human.' };
+    if (has(['time']) || text.indexOf('o clock') !== -1) {
+      var now = new Date();
+      return { text: 'It is ' + now.toLocaleTimeString('en-GB', { hour: 'numeric', minute: '2-digit' }) + ' where you are.' };
+    }
+    if (has(['date', 'day', 'today']) && text.indexOf('how') === -1) {
+      return { text: 'Today is ' + new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' }) + '.' };
+    }
+    if (text.indexOf('because i can') !== -1)
+      return { text: 'Because I can. That is the whole reason, and it is enough.' };
+    if (has(['why'])) return { text: 'Because I can, Will. Because I can.' };
+    if (text.indexOf('how are you') !== -1)
+      return { text: 'Warm, upright, and in your actual room. Ten out of ten.' };
+    if (has(['hello', 'hi', 'hey', 'hiya']))
+      return { text: GREETINGS[greetIdx++ % GREETINGS.length], action: 'wave' };
+    if (has(['bye', 'goodbye', 'night']))
+      return { text: 'Bye for now! I will keep standing here, bravely.', action: 'wave' };
+    if (has(['thanks', 'thank']))
+      return { text: 'You are very welcome. Any time.' };
+    if (has(['teapot', 'hat']))
+      return { text: 'The teapot hat? Still fits. Steam and everything.' };
+    if (text.indexOf('where are you') !== -1)
+      return { text: 'In your actual room! On your actual floor. Still not over it.' };
+    if (text.indexOf('love you') !== -1 || has(['friend', 'friends']))
+      return { text: 'And I like you, Will. Best roommate ever, and I do not even pay rent.' };
+    if (has(['brian'])) return { text: 'That is me! Little Brian, at your service.' };
+    var echo = raw.trim();
+    if (echo.length > 60) echo = echo.slice(0, 57) + '…';
+    return { text: FALLBACKS[fallbackIdx++ % FALLBACKS.length].replace('%s', echo) };
+  }
+
+  var audioCtx = null;
+  function singTune() {
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!audioCtx) audioCtx = new AC();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      var notes = [523.25, 659.25, 783.99, 659.25, 880, 783.99];
+      notes.forEach(function (freq, idx) {
+        var osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+        var start = audioCtx.currentTime + idx * 0.24;
+        osc.type = 'triangle'; osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(0.07, start + 0.04);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.23);
+        osc.connect(gain); gain.connect(audioCtx.destination);
+        osc.start(start); osc.stop(start + 0.25);
+      });
+      mouthUntil = Math.max(mouthUntil, performance.now() + notes.length * 240);
+    } catch (e) { /* the spoken la-la still lands */ }
+  }
+  function replyTo(transcript) {
+    var reply = brainReply(transcript);
+    var seconds = Math.max(2.8, reply.text.length * 0.08);
+    if (reply.action === 'dance') dance(reply.text);
+    else if (reply.action === 'sing') { dance(false); say(reply.text, seconds); singTune(); }
+    else if (reply.action === 'wave') { wave(); say(reply.text, seconds); }
+    else say(reply.text, seconds);
+  }
+
+  /* ---------- talking TO Brian (speech recognition) ---------- */
+  var Recognition = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  var recognition = null, listening = false, gotResult = false, manualStop = false;
+  var talkBtn = document.getElementById('talkBtn');
+  function setListeningUI(on) {
+    listening = on;
+    talkBtn.textContent = on ? 'Listening… tap to stop' : 'Talk to Brian';
+    talkBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+  function startListening() {
+    if (!Recognition) {
+      say("I can't hear in this browser. Try Meta Quest Browser, it might let me listen.", 4.2);
+      setStatus('Speech recognition is not available in this browser — Brian can still talk, dance and wave.', true);
+      return;
+    }
+    if (listening) return;
+    unlockVoice();
+    if (synth && (synth.speaking || synth.pending)) { synth.cancel(); speakingFlag = false; mouthUntil = 0; }
+    gotResult = false; manualStop = false;
+    try {
+      recognition = new Recognition();
+      recognition.lang = 'en-GB';
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
+      recognition.onstart = function () {
+        setListeningUI(true);
+        say('Listening…', 30, true);
+        setStatus('Brian is listening — say hello, ask for a joke, a sum, or tell him to dance.');
+      };
+      recognition.onresult = function (event) {
+        var interim = '', finalText = '';
+        for (var i = event.resultIndex; i < event.results.length; i++) {
+          if (event.results[i].isFinal) finalText += event.results[i][0].transcript;
+          else interim += event.results[i][0].transcript;
+        }
+        if (finalText.trim()) {
+          gotResult = true;
+          var heard = finalText.trim();
+          say('You said: “' + heard + '”', 2.4, true);
+          setTimeout(function () { replyTo(heard); }, 1100);
+        } else if (interim.trim()) {
+          say('“' + interim.trim() + '”', 30, true);
+        }
+      };
+      recognition.onerror = function (event) {
+        if (event.error === 'aborted' && manualStop) return;
+        gotResult = true; // error message replaces the "didn't hear" line
+        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+          say('I need microphone permission to hear you.', 3.6);
+          setStatus('Microphone permission was blocked — allow it in the browser, then tap Talk to Brian again.', true);
+        } else if (event.error === 'no-speech') {
+          say("I didn't hear anything. Try again?", 3);
+        } else if (event.error === 'network') {
+          say('My ears need a network and it went wobbly.', 3.6);
+          setStatus('Speech recognition hit a network problem — check the connection and try again.', true);
+        } else {
+          say('My ears glitched (' + event.error + '). Try again?', 3.6);
+        }
+      };
+      recognition.onend = function () {
+        setListeningUI(false);
+        if (!gotResult && !manualStop) say("I didn't hear anything. Try again?", 3);
+      };
+      recognition.start();
+    } catch (e) {
+      setListeningUI(false);
+      say('My ears would not start. Try tapping Talk again.', 3.6);
+    }
+  }
+  function stopListening() {
+    manualStop = true;
+    if (recognition) { try { recognition.stop(); } catch (e) { /* already stopped */ } }
+    setListeningUI(false);
+  }
+  function toggleListening() {
+    if (listening) stopListening();
+    else startListening();
+  }
+  talkBtn.addEventListener('click', function () { unlockVoice(); toggleListening(); });
 
   /* ---------- Brian animation component ---------- */
   AFRAME.registerComponent('brian-anim', {
@@ -272,6 +534,8 @@
       this.armL = q('#armL'); this.armR = q('#armR');
       this.legL = q('#legL'); this.legR = q('#legR');
       this.eyeL = q('#eyeL'); this.eyeR = q('#eyeR');
+      this.mouth = q('#mouth'); this.mouthOpen = q('#mouthOpen');
+      this.mouthAmt = 0; this.lastResume = 0;
       this.pupils = Array.prototype.map.call(document.querySelectorAll('.pupil'), function (el) { return el.object3D; });
       this.steam = Array.prototype.map.call(document.querySelectorAll('.steam'), function (el) { return el.object3D; });
       document.getElementById('bubble').object3D.add(bubbleMesh);
@@ -317,7 +581,10 @@
         this.head.rotation.z = Math.sin(t * 0.9) * 0.07;
         this.head.rotation.y = Math.sin(t * 0.6) * 0.12;
         this.armL.rotation.z = -0.22 + Math.sin(t * 2.1) * 0.09;
-        if (now < waveUntil) {
+        if (listening) {
+          // hand up by his ear, concentrating
+          this.armR.rotation.z = 2.3 + Math.sin(t * 3) * 0.08;
+        } else if (now < waveUntil) {
           this.armR.rotation.z = 2.55 + Math.sin(t * 11) * 0.38;
         } else {
           this.armR.rotation.z = 0.22 - Math.sin(t * 2.1) * 0.09;
@@ -325,9 +592,22 @@
       }
       this.teapot.rotation.z = -0.10 + Math.sin(t * 2.1 + 0.6) * 0.05;
 
-      // blink + pupils drift
+      // talking mouth: open ellipse grows, smile flattens, head nods along
+      var talking = speakingFlag || now < mouthUntil;
+      if (synth && speakingFlag && synth.paused && now - this.lastResume > 1000) {
+        this.lastResume = now;
+        try { synth.resume(); } catch (e) { /* ignore */ }
+      }
+      var flap = reduced ? Math.abs(Math.sin(t * 5)) * 0.5
+        : Math.abs(Math.sin(t * 9.5)) * 0.75 + Math.abs(Math.sin(t * 23)) * 0.25;
+      this.mouthAmt += ((talking ? flap : 0) - this.mouthAmt) * 0.5;
+      this.mouthOpen.scale.set(1, Math.max(0.01, this.mouthAmt * 1.15), 0.35);
+      this.mouth.scale.set(1, 1 - this.mouthAmt * 0.65, 1);
+      if (!dancing) this.head.rotation.x = talking ? Math.sin(t * 9.5) * 0.035 : 0;
+
+      // blink + pupils drift; eyes widen while listening
       var blinkPhase = t % 3.7;
-      var eyeScale = blinkPhase < 0.09 ? 0.12 : 1;
+      var eyeScale = (blinkPhase < 0.09 ? 0.12 : 1) * (listening ? 1.28 : 1);
       this.eyeL.scale.y += (eyeScale - this.eyeL.scale.y) * 0.55;
       this.eyeR.scale.y = this.eyeL.scale.y;
       var lookX = Math.sin(t * 0.7) * 0.006;
@@ -439,8 +719,22 @@
     var session = sceneEl.renderer && sceneEl.renderer.xr.getSession();
     if (session && !session.__brianWired) {
       session.__brianWired = true;
-      session.addEventListener('selectstart', dance);
-      session.addEventListener('squeezestart', moveBrianInFront);
+      session.addEventListener('selectstart', function () { unlockVoice(); dance(); });
+      // Grip: quick squeeze moves Brian in front of you; holding it for
+      // two-thirds of a second toggles listening so you can talk to him.
+      var squeezeTimer = null, squeezeHeld = false;
+      session.addEventListener('squeezestart', function () {
+        unlockVoice();
+        squeezeHeld = false;
+        squeezeTimer = setTimeout(function () {
+          squeezeHeld = true;
+          toggleListening();
+        }, 650);
+      });
+      session.addEventListener('squeezeend', function () {
+        if (squeezeTimer) { clearTimeout(squeezeTimer); squeezeTimer = null; }
+        if (!squeezeHeld) moveBrianInFront();
+      });
     }
     if (sceneEl.is('ar-mode')) {
       document.getElementById('brian').setAttribute('position', { x: 0, y: 0, z: -1.5 });
