@@ -164,8 +164,8 @@
 
 <div id="ui">
   <div id="instructions">Open in <b>Meta Quest Browser</b>, tap <b>Enter AR</b> — Brian stands on your real floor.<br />
-    Trigger = dance and talk · tap grip = move him · hold grip = talk to him · sound on, he speaks out loud<br />
-    Little Brian has a tiny local brain, not the full Brian — try greetings, jokes, sums, or “dance!”</div>
+    Trigger = dance and talk · tap grip = move him · hold grip = talk to him (squeeze again or pause when done) · sound on<br />
+    First talk downloads his tiny ears once (~40 MB, then cached) — try greetings, jokes, sums, or “dance!”</div>
   <div class="dock">
     <div id="status" role="status">Checking whether this browser can do passthrough AR…</div>
     <button id="enterAr" type="button">Enter AR · Brian in your room</button>
@@ -446,21 +446,295 @@
     else say(reply.text, seconds);
   }
 
-  /* ---------- talking TO Brian (speech recognition) ---------- */
+  /* ---------- talking TO Brian ----------
+     Meta Quest Browser has no working SpeechRecognition (it is a stub that
+     fails in immersive-ar), even though speechSynthesis works — that is why
+     Brian could talk but never listen. So: use the browser's own
+     recognition only where it genuinely works (desktop Chrome, 2D), and
+     everywhere else give Brian on-device Whisper ears via transformers.js:
+     record the mic, transcribe locally with a tiny quantized model, feed
+     the words into the same little brain. Model downloads once (~40 MB)
+     and is cached by the browser. */
   var Recognition = window.SpeechRecognition || window.webkitSpeechRecognition || null;
   var recognition = null, listening = false, gotResult = false, manualStop = false;
+  var nativeBroken = false;
   var talkBtn = document.getElementById('talkBtn');
+  function setTalkUI(label, pressed) {
+    talkBtn.textContent = label;
+    talkBtn.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+  }
   function setListeningUI(on) {
     listening = on;
-    talkBtn.textContent = on ? 'Listening… tap to stop' : 'Talk to Brian';
-    talkBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    setTalkUI(on ? 'Listening… tap to stop' : 'Talk to Brian', on);
   }
-  function startListening() {
-    if (!Recognition) {
-      say("I can't hear in this browser. Try Meta Quest Browser, it might let me listen.", 4.2);
-      setStatus('Speech recognition is not available in this browser — Brian can still talk, dance and wave.', true);
+  function nativeLikelyWorks() {
+    if (!Recognition || nativeBroken) return false;
+    if (/OculusBrowser|Quest/i.test(navigator.userAgent || '')) return false;
+    if (sceneEl.is('vr-mode')) return false; // native recognition dies in immersive
+    return true;
+  }
+  function heardTranscript(heard) {
+    say('You said: “' + heard + '”', 2.4, true);
+    setTimeout(function () { replyTo(heard); }, 1100);
+  }
+
+  /* ----- Whisper ears (transformers.js, loaded from CDN on demand) ----- */
+  var transcriber = null, transcriberPromise = null;
+  var whisperShowProgress = false, whisperPctShown = -1, progressFiles = {};
+  var whisperBusy = false; // loading the model or transcribing
+  function whisperProgress(info) {
+    if (!info) return;
+    if (info.status === 'progress' && info.file) {
+      progressFiles[info.file] = { loaded: info.loaded || 0, total: info.total || 0 };
+    }
+    if (!whisperShowProgress) return;
+    var loaded = 0, total = 0;
+    Object.keys(progressFiles).forEach(function (f) {
+      loaded += progressFiles[f].loaded;
+      total += progressFiles[f].total;
+    });
+    if (!total) return;
+    var pct = Math.min(99, Math.floor(loaded / total * 100));
+    if (pct <= whisperPctShown) return; // totals grow as files are found; never count backwards
+    whisperPctShown = pct;
+    say('Learning to listen… ' + pct + '%', 30, true);
+    setStatus('Downloading Brian’s tiny ears (one time, ~40 MB)… ' + pct + '% — wait for “Listening”, then speak.');
+  }
+  function loadWhisper(showProgress) {
+    if (showProgress) whisperShowProgress = true;
+    if (transcriber) return Promise.resolve(transcriber);
+    if (transcriberPromise) return transcriberPromise;
+    // Dynamic import of the CDN ESM build from this classic script: the
+    // page runs top-level (GitHub Pages / Quest Browser), so this is fine.
+    transcriberPromise = import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5/dist/transformers.min.js')
+      .then(function (mod) {
+        try {
+          mod.env.allowLocalModels = false;
+          mod.env.useBrowserCache = true;
+        } catch (e) { /* defaults are fine too */ }
+        return mod.pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny.en', {
+          dtype: 'q8',
+          device: 'wasm',
+          progress_callback: whisperProgress
+        });
+      })
+      .then(function (t) { transcriber = t; return t; })
+      .catch(function (err) { transcriberPromise = null; throw err; });
+    return transcriberPromise;
+  }
+
+  function requestMic() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      var err = new Error('no getUserMedia');
+      err.name = 'NotSupportedError';
+      return Promise.reject(err);
+    }
+    return navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    });
+  }
+  function stopStream(stream) {
+    if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+  }
+
+  /* ----- mic recording: raw PCM so we can watch for silence ourselves ----- */
+  var recording = false, recStopping = false;
+  var recStream = null, recSource = null, recProcessor = null, recGain = null;
+  var recChunks = [], recSampleRate = 48000, recStart = 0, recLastSpeech = 0;
+  var recSpeech = false, recPeak = 0, recHeardShown = false;
+  function beginRecording(stream) {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) { stopStream(stream); throw new Error('no AudioContext'); }
+    if (!audioCtx) audioCtx = new AC();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    recStream = stream;
+    recChunks = []; recSpeech = false; recPeak = 0; recHeardShown = false;
+    recStopping = false;
+    recSampleRate = audioCtx.sampleRate;
+    recStart = performance.now();
+    recLastSpeech = recStart;
+    recording = true;
+    listening = true;
+    setTalkUI('Listening… tap when done', true);
+    say('Listening… speak now!', 30, true);
+    setStatus('Brian is listening — speak, then tap Talk / squeeze the grip, or just pause and he will answer.');
+    recSource = audioCtx.createMediaStreamSource(stream);
+    recProcessor = audioCtx.createScriptProcessor(4096, 1, 1);
+    recGain = audioCtx.createGain();
+    recGain.gain.value = 0; // capture only, never play the mic back
+    recProcessor.onaudioprocess = function (event) {
+      if (!recording) return;
+      var input = event.inputBuffer.getChannelData(0);
+      recChunks.push(new Float32Array(input));
+      var sum = 0;
+      for (var i = 0; i < input.length; i++) {
+        sum += input[i] * input[i];
+        var a = Math.abs(input[i]);
+        if (a > recPeak) recPeak = a;
+      }
+      var rms = Math.sqrt(sum / input.length);
+      var now = performance.now();
+      if (rms > 0.015) {
+        recSpeech = true;
+        recLastSpeech = now;
+        if (!recHeardShown) {
+          recHeardShown = true;
+          say('Listening… I hear you!', 30, true);
+        }
+      }
+      var spokeLongEnough = recSpeech && now - recStart > 900 && now - recLastSpeech > 1400;
+      if (spokeLongEnough || now - recStart > 8000) requestFinishRecording();
+    };
+    recSource.connect(recProcessor);
+    recProcessor.connect(recGain);
+    recGain.connect(audioCtx.destination);
+  }
+  function requestFinishRecording() {
+    if (!recording || recStopping) return;
+    recStopping = true;
+    setTimeout(finishRecording, 0);
+  }
+  function cleanupRecording() {
+    try { if (recProcessor) recProcessor.disconnect(); } catch (e) { /* already gone */ }
+    try { if (recSource) recSource.disconnect(); } catch (e) { /* already gone */ }
+    try { if (recGain) recGain.disconnect(); } catch (e) { /* already gone */ }
+    recProcessor = recSource = recGain = null;
+    stopStream(recStream);
+    recStream = null;
+  }
+  function preparePcm16k() {
+    var length = 0;
+    recChunks.forEach(function (c) { length += c.length; });
+    var pcm = new Float32Array(length);
+    var offset = 0;
+    recChunks.forEach(function (c) { pcm.set(c, offset); offset += c.length; });
+    recChunks = [];
+    // Trim leading/trailing silence (with a little padding) and lift quiet
+    // voices, so Whisper hears speech rather than room tone.
+    var first = -1, last = -1;
+    for (var i = 0; i < pcm.length; i++) {
+      if (Math.abs(pcm[i]) > 0.015) { if (first === -1) first = i; last = i; }
+    }
+    if (first !== -1) {
+      var pad = Math.floor(recSampleRate * 0.25);
+      pcm = pcm.slice(Math.max(0, first - pad), Math.min(pcm.length, last + pad));
+    }
+    var peak = 0;
+    for (var j = 0; j < pcm.length; j++) peak = Math.max(peak, Math.abs(pcm[j]));
+    if (peak > 0.01 && peak < 0.85) {
+      var gain = Math.min(0.85 / peak, 6);
+      for (var k = 0; k < pcm.length; k++) pcm[k] *= gain;
+    }
+    if (recSampleRate === 16000) return Promise.resolve(pcm);
+    if (typeof OfflineAudioContext !== 'undefined') {
+      var outLength = Math.max(1, Math.ceil(pcm.length * 16000 / recSampleRate));
+      var offline = new OfflineAudioContext(1, outLength, 16000);
+      var buffer = offline.createBuffer(1, pcm.length, recSampleRate);
+      buffer.copyToChannel(pcm, 0);
+      var src = offline.createBufferSource();
+      src.buffer = buffer;
+      src.connect(offline.destination);
+      src.start();
+      return offline.startRendering().then(function (rendered) {
+        return new Float32Array(rendered.getChannelData(0));
+      });
+    }
+    // Fallback: plain linear resample.
+    var ratio = recSampleRate / 16000;
+    var out = new Float32Array(Math.floor(pcm.length / ratio));
+    for (var n = 0; n < out.length; n++) out[n] = pcm[Math.floor(n * ratio)];
+    return Promise.resolve(out);
+  }
+  function finishRecording() {
+    if (!recording) return;
+    recording = false;
+    cleanupRecording();
+    var durationMs = performance.now() - recStart;
+    if (!recSpeech || recPeak < 0.01 || durationMs < 350) {
+      listening = false;
+      setTalkUI('Talk to Brian', false);
+      say("I didn't hear anything. Try again?", 3);
       return;
     }
+    whisperBusy = true;
+    listening = true; // hand stays by his ear while he thinks
+    setTalkUI('Brian is thinking…', false);
+    say('Thinking…', 30, true);
+    preparePcm16k()
+      .then(function (pcm16k) { return transcriber(pcm16k); })
+      .then(function (result) {
+        var heard = ((result && result.text) || '')
+          .replace(/\[[^\]]*\]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        whisperBusy = false;
+        listening = false;
+        setTalkUI('Talk to Brian', false);
+        if (!/[a-z0-9]/i.test(heard)) {
+          say("I didn't catch that. Try again?", 3);
+          return;
+        }
+        heardTranscript(heard);
+      })
+      .catch(function () {
+        whisperBusy = false;
+        listening = false;
+        setTalkUI('Talk to Brian', false);
+        say('My ears glitched. Try again?', 3.6);
+      });
+  }
+  function startWhisperListening() {
+    if (recording || whisperBusy) return;
+    unlockVoice();
+    if (synth && (synth.speaking || synth.pending)) { synth.cancel(); speakingFlag = false; mouthUntil = 0; }
+    whisperBusy = true;
+    listening = true;
+    setTalkUI(transcriber ? 'Opening ears…' : 'Learning to listen…', false);
+    say(transcriber ? 'Opening ears…' : 'Learning to listen…', 30, true);
+    var stage = 'mic';
+    // Permission first (so a denial does not waste a 40 MB download), then
+    // the model, then a fresh mic stream to actually record from.
+    requestMic()
+      .then(function (stream) {
+        stopStream(stream);
+        stage = 'model';
+        return loadWhisper(true);
+      })
+      .then(function () {
+        stage = 'mic';
+        return requestMic();
+      })
+      .then(function (stream) {
+        whisperBusy = false;
+        beginRecording(stream);
+      })
+      .catch(function (err) {
+        whisperBusy = false;
+        recording = false;
+        cleanupRecording();
+        listening = false;
+        setTalkUI('Talk to Brian', false);
+        var name = (err && err.name) || '';
+        if (name === 'NotAllowedError' || name === 'SecurityError') {
+          say('I need microphone permission to hear you.', 4.2);
+          setStatus('Microphone permission was blocked — allow the microphone for this page (in AR: exit, tap Talk to Brian, allow it, then re-enter), then try again.', true);
+        } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+          say('I cannot find a microphone.', 3.6);
+          setStatus('No microphone was found on this device, so Brian cannot hear you here.', true);
+        } else if (name === 'NotSupportedError') {
+          say('This browser will not give me a microphone.', 4.2);
+          setStatus('This browser does not expose a microphone to web pages — try Meta Quest Browser or desktop Chrome.', true);
+        } else if (stage === 'model') {
+          say('My ears could not download. Check the connection and try again?', 4.6);
+          setStatus('Brian’s ears (a ~40 MB one-time download) could not load — check the connection, then tap Talk to Brian again.', true);
+        } else {
+          say('My ears would not start. Try tapping Talk again.', 3.6);
+        }
+      });
+  }
+
+  /* ----- browser-native recognition (desktop Chrome fast path) ----- */
+  function startNativeListening() {
     if (listening) return;
     unlockVoice();
     if (synth && (synth.speaking || synth.pending)) { synth.cancel(); speakingFlag = false; mouthUntil = 0; }
@@ -483,45 +757,56 @@
         }
         if (finalText.trim()) {
           gotResult = true;
-          var heard = finalText.trim();
-          say('You said: “' + heard + '”', 2.4, true);
-          setTimeout(function () { replyTo(heard); }, 1100);
+          heardTranscript(finalText.trim());
         } else if (interim.trim()) {
           say('“' + interim.trim() + '”', 30, true);
         }
       };
       recognition.onerror = function (event) {
         if (event.error === 'aborted' && manualStop) return;
-        gotResult = true; // error message replaces the "didn't hear" line
-        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        gotResult = true; // error/fallback message replaces the "didn't hear" line
+        if (event.error === 'service-not-allowed' || event.error === 'network' || event.error === 'audio-capture') {
+          // The stub-browser failure mode: grow Whisper ears instead.
+          nativeBroken = true;
+          setListeningUI(false);
+          say('Those ears do not work here — growing new ones…', 3.4, true);
+          startWhisperListening();
+        } else if (event.error === 'not-allowed') {
           say('I need microphone permission to hear you.', 3.6);
           setStatus('Microphone permission was blocked — allow it in the browser, then tap Talk to Brian again.', true);
         } else if (event.error === 'no-speech') {
           say("I didn't hear anything. Try again?", 3);
-        } else if (event.error === 'network') {
-          say('My ears need a network and it went wobbly.', 3.6);
-          setStatus('Speech recognition hit a network problem — check the connection and try again.', true);
         } else {
-          say('My ears glitched (' + event.error + '). Try again?', 3.6);
+          nativeBroken = true;
+          setListeningUI(false);
+          startWhisperListening();
         }
       };
       recognition.onend = function () {
-        setListeningUI(false);
+        if (!nativeBroken) setListeningUI(false);
         if (!gotResult && !manualStop) say("I didn't hear anything. Try again?", 3);
       };
       recognition.start();
     } catch (e) {
+      nativeBroken = true;
       setListeningUI(false);
-      say('My ears would not start. Try tapping Talk again.', 3.6);
+      startWhisperListening();
     }
   }
+  function startListening() {
+    if (nativeLikelyWorks()) startNativeListening();
+    else startWhisperListening();
+  }
   function stopListening() {
+    if (recording) { requestFinishRecording(); return; }
     manualStop = true;
     if (recognition) { try { recognition.stop(); } catch (e) { /* already stopped */ } }
     setListeningUI(false);
   }
   function toggleListening() {
-    if (listening) stopListening();
+    if (recording) requestFinishRecording();
+    else if (whisperBusy) say('One moment…', 2, true);
+    else if (listening) stopListening();
     else startListening();
   }
   talkBtn.addEventListener('click', function () { unlockVoice(); toggleListening(); });
@@ -721,10 +1006,16 @@
       session.__brianWired = true;
       session.addEventListener('selectstart', function () { unlockVoice(); dance(); });
       // Grip: quick squeeze moves Brian in front of you; holding it for
-      // two-thirds of a second toggles listening so you can talk to him.
+      // two-thirds of a second starts listening so you can talk to him;
+      // squeezing again (or just pausing) finishes and he answers.
       var squeezeTimer = null, squeezeHeld = false;
       session.addEventListener('squeezestart', function () {
         unlockVoice();
+        if (recording) {
+          squeezeHeld = true; // this squeeze means "done talking", not "move"
+          requestFinishRecording();
+          return;
+        }
         squeezeHeld = false;
         squeezeTimer = setTimeout(function () {
           squeezeHeld = true;
@@ -740,6 +1031,9 @@
       document.getElementById('brian').setAttribute('position', { x: 0, y: 0, z: -1.5 });
       wave();
       say("I'm in your actual room!", 4);
+      // Grow his Whisper ears in the background (one-time ~40 MB download,
+      // then browser-cached) so holding the grip is ready when Will is.
+      loadWhisper(false).catch(function () { /* Talk tap retries with progress */ });
     }
   });
   sceneEl.addEventListener('exit-vr', function () {
@@ -778,7 +1072,7 @@
       a.download = 'brian-in-my-room.html';
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(function () { URL.revokeObjectURL(a.href); }, 4000);
-      setStatus('Downloaded brian-in-my-room.html — one file, works offline in Quest Browser too.');
+      setStatus('Downloaded brian-in-my-room.html — one file; Brian’s ears download once (~40 MB) then stay cached.');
     }).catch(function () {
       setStatus('Download was blocked here — open this page in a normal browser tab and try again.', true);
     });
